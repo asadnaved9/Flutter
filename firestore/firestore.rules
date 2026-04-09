@@ -1,0 +1,96 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ── Helper Functions ────────────────────────────────────────────────────
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return request.auth.uid == uid;
+    }
+
+    function hasRole(role) {
+      return request.auth.token.role == role;
+    }
+
+    function isAdmin() {
+      return hasRole('admin');
+    }
+
+    function isTrainer() {
+      return hasRole('trainer') || hasRole('admin');
+    }
+
+    function isAdminOrOwner(uid) {
+      return isOwner(uid) || isAdmin();
+    }
+
+    function hasActiveSubscription() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid))
+        .data.currentSubscription.status in ['active', 'trialing'];
+    }
+
+    // ── users collection ────────────────────────────────────────────────────
+    match /users/{uid} {
+      // Members read own profile; admins read all
+      allow read: if isAdminOrOwner(uid);
+
+      // Only admins (or Cloud Functions via service account) can write
+      // members update limited own fields (fcmToken, profile)
+      allow create: if isOwner(uid);
+      allow update: if isAdmin() ||
+        (isOwner(uid) && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['fcmToken', 'fullName', 'phoneNumber', 'avatarUrl', 'emergencyContact']));
+      allow delete: if isAdmin();
+
+      // ── attendance subcollection ──────────────────────────────────────────
+      match /attendance/{attendanceId} {
+        allow read: if isAdminOrOwner(uid);
+        // Members can create their own check-ins (with active subscription)
+        allow create: if isOwner(uid) && hasActiveSubscription();
+        // Only admins can update/delete attendance records
+        allow update, delete: if isAdmin();
+      }
+
+      // ── assigned_plans subcollection ─────────────────────────────────────
+      match /assigned_plans/{planId} {
+        allow read: if isAdminOrOwner(uid);
+        // Trainers and admins assign plans; members can update their own progress
+        allow create, delete: if isTrainer();
+        allow update: if isTrainer() ||
+          (isOwner(uid) && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['progress']));
+      }
+    }
+
+    // ── subscriptions collection ────────────────────────────────────────────
+    // Writeable only via Cloud Functions (service account) — clients read only
+    match /subscriptions/{subscriptionId} {
+      allow read: if isAuthenticated() &&
+        (resource.data.memberId == request.auth.uid || isAdmin());
+      allow write: if false; // Cloud Functions only
+    }
+
+    // ── subscription_plans collection ───────────────────────────────────────
+    match /subscription_plans/{planId} {
+      allow read: if isAuthenticated();
+      allow write: if isAdmin();
+    }
+
+    // ── diet_plans collection ───────────────────────────────────────────────
+    match /diet_plans/{planId} {
+      // Authenticated members can read public plans or plans assigned to them
+      allow read: if isAuthenticated() &&
+        (resource.data.isPublic == true || isTrainer());
+      allow create, update, delete: if isTrainer();
+    }
+
+    // ── gym_locations collection ────────────────────────────────────────────
+    match /gym_locations/{locationId} {
+      allow read: if isAuthenticated();
+      allow write: if isAdmin();
+    }
+  }
+}
